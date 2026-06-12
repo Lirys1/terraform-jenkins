@@ -1,0 +1,178 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_DEFAULT_REGION = 'us-east-1'
+        TF_IN_AUTOMATION   = 'true'
+    }
+
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['deploy', 'destroy'],
+            description: 'deploy = créer | destroy = supprimer un VPC'
+        )
+        string(name: 'VPC_X', defaultValue: '10')
+        string(name: 'INSTANCE_TYPE', defaultValue: 't3.micro')
+    }
+
+    stages {
+
+        stage('Sélection du VPC à détruire') {
+            when { expression { params.ACTION == 'destroy' } }
+            steps {
+                script {
+                    def liste = sh(
+                        script: """
+                            aws ec2 describe-vpcs \
+                                --query "Vpcs[].[VpcId, Tags[?Key=='Name'].Value|[0]]" \
+                                --output text | awk '{print \$1 " — " (\$2=="None"?"sans-nom":\$2)}'
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    def choix = input(
+                        message: "Quel VPC veux‑tu supprimer ?",
+                        parameters: [
+                            choice(name: 'VPC_CIBLE', choices: liste)
+                        ]
+                    )
+
+                    env.VPC_ID = choix.split(' ')[0]
+                }
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // DEPLOY
+        // ───────────────────────────────────────────────
+
+        stage('Terraform Init') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                sh 'terraform init -input=false'
+            }
+        }
+
+        stage('Terraform Plan') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                sh """
+                    terraform plan -input=false \
+                        -var="vpc_x=${params.VPC_X}" \
+                        -var="instance_type=${params.INSTANCE_TYPE}" \
+                        -out=tfplan
+                """
+                sh "terraform show tfplan"
+            }
+        }
+
+        stage('Confirmation après plan') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+                    def choix = input(
+                        message: "Que veux‑tu faire ?",
+                        parameters: [
+                            choice(
+                                name: 'CHOIX',
+                                choices: ['deploy', 'list_vpcs', 'annuler']
+                            )
+                        ]
+                    )
+
+                    if (choix == 'annuler') {
+                        error("Déploiement annulé.")
+                    }
+
+                    if (choix == 'list_vpcs') {
+                        def liste = sh(
+                            script: """
+                                aws ec2 describe-vpcs \
+                                    --query "Vpcs[].[VpcId, Tags[?Key=='Name'].Value|[0]]" \
+                                    --output text | awk '{print \$1 " — " (\$2=="None"?"sans-nom":\$2)}'
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        echo "VPC existants :\n${liste}"
+
+                        def confirm = input(
+                            message: "Déployer maintenant ?",
+                            parameters: [
+                                choice(name: 'CONFIRM', choices: ['oui', 'non'])
+                            ]
+                        )
+
+                        if (confirm == 'non') {
+                            error("Déploiement annulé.")
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                sh 'terraform apply -input=false -auto-approve tfplan'
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // DESTROY
+        // ───────────────────────────────────────────────
+
+        stage('Suppression du VPC') {
+            when { expression { params.ACTION == 'destroy' } }
+            steps {
+                sh """
+                    set -e
+                    VPC="${env.VPC_ID}"
+
+                    INSTANCES=\$(aws ec2 describe-instances \
+                        --filters "Name=vpc-id,Values=\$VPC" \
+                        --query "Reservations[].Instances[].InstanceId" \
+                        --output text)
+
+                    if [ -n "\$INSTANCES" ]; then
+                        aws ec2 terminate-instances --instance-ids \$INSTANCES
+                        aws ec2 wait instance-terminated --instance-ids \$INSTANCES
+                    fi
+
+                    IGW=\$(aws ec2 describe-internet-gateways \
+                        --filters "Name=attachment.vpc-id,Values=\$VPC" \
+                        --query "InternetGateways[].InternetGatewayId" \
+                        --output text)
+
+                    if [ -n "\$IGW" ]; then
+                        aws ec2 detach-internet-gateway --internet-gateway-id \$IGW --vpc-id \$VPC
+                        aws ec2 delete-internet-gateway --internet-gateway-id \$IGW
+                    fi
+
+                    for sn in \$(aws ec2 describe-subnets \
+                        --filters "Name=vpc-id,Values=\$VPC" \
+                        --query "Subnets[].SubnetId" --output text); do
+                        aws ec2 delete-subnet --subnet-id \$sn
+                    done
+
+                    for rt in \$(aws ec2 describe-route-tables \
+                        --filters "Name=vpc-id,Values=\$VPC" \
+                        --query "RouteTables[?Associations[?Main=='false']||Associations==[]].RouteTableId" \
+                        --output text); do
+                        aws ec2 delete-route-table --route-table-id \$rt
+                    done
+
+                    for sg in \$(aws ec2 describe-security-groups \
+                        --filters "Name=vpc-id,Values=\$VPC" \
+                        --query "SecurityGroups[?GroupName!='default'].GroupId" \
+                        --output text); do
+                        aws ec2 delete-security-group --group-id \$sg
+                    done
+
+                    aws ec2 delete-vpc --vpc-id \$VPC
+                """
+            }
+        }
+    }
+}
